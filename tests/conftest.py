@@ -97,6 +97,7 @@ def paths(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "CONFIG_PATH", config_dir / "config.json")
     monkeypatch.setattr(config, "WINDOW_STATE_PATH", config_dir / "state.json")
     monkeypatch.setattr(config, "PIDFILE_PATH", state_dir / "daemon.pid")
+    monkeypatch.setattr(config, "SEEN_AGENTS_PATH", state_dir / "seen-agents.json")
     monkeypatch.setattr(config, "SOCKET_PATH", tmp_path / "pet4agents.sock")
     monkeypatch.setattr(config, "LEGACY_SOCKET_PATH", tmp_path / "legacy.sock")
     monkeypatch.setattr(config, "VENV_DIR", data_dir / "venv")

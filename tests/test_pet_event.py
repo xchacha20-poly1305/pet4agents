@@ -725,6 +725,139 @@ class TestCmdEvent:
         assert json.loads(capsys.readouterr().out) == {"decision": "allow"}
 
 
+class TestPreInvocationSpawnOnce:
+    @pytest.fixture()
+    def no_stdin(self, monkeypatch):
+        class _Tty:
+            def isatty(self):
+                return True
+
+        monkeypatch.setattr(sys, "stdin", _Tty())
+
+    @staticmethod
+    def _write_stat(proc_dir: Path, pid: int, comm: str, starttime: int) -> None:
+        # Fields 3..21 (19 fields) followed by field 22 (starttime).
+        rest = " ".join(["S"] + ["0"] * 18 + [str(starttime)])
+        (proc_dir / "stat").write_text(f"{pid} ({comm}) {rest}\n")
+
+    def test_read_process_starttime_handles_spaces_and_parens(self, fake_proc):
+        d = fake_proc(123, comm="agy (cli)")
+        self._write_stat(d, 123, "agy (cli)", 987654)
+        assert pet_event._read_process_starttime(123) == "987654"
+        assert pet_event._read_process_starttime(999) == ""
+
+    def test_pre_invocation_spawns_once_per_process(
+        self, paths, fake_proc, no_stdin, monkeypatch
+    ):
+        d = fake_proc(200, comm="agy")
+        self._write_stat(d, 200, "agy", 1111)
+        spawned = []
+        monkeypatch.setattr(pet_event, "spawn_daemon_event_worker", lambda p: spawned.append(p))
+        monkeypatch.setattr(pet_event, "find_agent_info",
+                            lambda: pet_event.AgentInfo(200, "antigravity"))
+
+        pet_event.cmd_event("PreInvocation")
+        pet_event.cmd_event("PreInvocation")
+        assert len(spawned) == 1
+
+    def test_pre_invocation_spawns_for_new_process_or_recycled_pid(
+        self, paths, fake_proc, no_stdin, monkeypatch
+    ):
+        d = fake_proc(200, comm="agy")
+        self._write_stat(d, 200, "agy", 1111)
+        spawned = []
+        monkeypatch.setattr(pet_event, "spawn_daemon_event_worker", lambda p: spawned.append(p))
+        monkeypatch.setattr(pet_event, "find_agent_info",
+                            lambda: pet_event.AgentInfo(200, "antigravity"))
+
+        pet_event.cmd_event("PreInvocation")
+        # Same PID reused by a newer process (different starttime).
+        self._write_stat(d, 200, "agy", 2222)
+        pet_event.cmd_event("PreInvocation")
+        assert len(spawned) == 2
+
+    def test_pre_invocation_does_not_respawn_after_daemon_exits(
+        self, paths, fake_proc, fake_daemon, no_stdin, monkeypatch
+    ):
+        d = fake_proc(300, comm="agy")
+        self._write_stat(d, 300, "agy", 3333)
+        spawned = []
+        monkeypatch.setattr(pet_event, "spawn_daemon_event_worker", lambda p: spawned.append(p))
+        monkeypatch.setattr(pet_event, "find_agent_info",
+                            lambda: pet_event.AgentInfo(300, "antigravity"))
+
+        # First PreInvocation goes to the running daemon and marks pid 300 seen.
+        pet_event.cmd_event("PreInvocation")
+        assert len(fake_daemon.wait_for(1)) == 1
+
+        # User manually exits the daemon; socket is gone.
+        monkeypatch.setattr(pet_event, "send_to_daemon", lambda payload, timeout=1.0: False)
+        pet_event.cmd_event("PreInvocation")
+        assert spawned == []
+
+    def test_session_start_always_spawns_even_when_process_already_seen(
+        self, paths, fake_proc, no_stdin, monkeypatch
+    ):
+        d = fake_proc(400, comm="antigravity")
+        self._write_stat(d, 400, "antigravity", 4444)
+        spawned = []
+        monkeypatch.setattr(pet_event, "spawn_daemon_event_worker", lambda p: spawned.append(p))
+        monkeypatch.setattr(pet_event, "find_agent_info",
+                            lambda: pet_event.AgentInfo(400, "antigravity"))
+
+        pet_event.cmd_event("SessionStart")
+        # Subsequent PreInvocation does not respawn...
+        pet_event.cmd_event("PreInvocation")
+        assert len(spawned) == 1
+        # ...but a brand new conversation (SessionStart) in the same process does.
+        pet_event.cmd_event("SessionStart")
+        assert len(spawned) == 2
+
+    def test_fallback_to_session_id_when_pid_unknown(
+        self, paths, tmp_path, monkeypatch
+    ):
+        spawned = []
+        monkeypatch.setattr(pet_event, "spawn_daemon_event_worker", lambda p: spawned.append(p))
+        monkeypatch.setattr(pet_event, "find_agent_info",
+                            lambda: pet_event.AgentInfo(0, "antigravity"))
+
+        def send(conv_id: str) -> None:
+            p = tmp_path / f"{conv_id}.json"
+            p.write_text(json.dumps({"conversationId": conv_id}))
+            with p.open() as fh:
+                monkeypatch.setattr(sys, "stdin", fh)
+                pet_event.cmd_event("PreInvocation")
+
+        send("conv-1")
+        send("conv-1")
+        send("conv-2")
+        assert [s["session_id"] for s in spawned] == ["conv-1", "conv-2"]
+
+    def test_prunes_dead_pids_on_new_claim(
+        self, paths, fake_proc, no_stdin, monkeypatch
+    ):
+        d1 = fake_proc(501, comm="agy")
+        self._write_stat(d1, 501, "agy", 5001)
+        d2 = fake_proc(502, comm="agy")
+        self._write_stat(d2, 502, "agy", 5002)
+        monkeypatch.setattr(pet_event, "spawn_daemon_event_worker", lambda p: None)
+
+        monkeypatch.setattr(pet_event, "find_agent_info",
+                            lambda: pet_event.AgentInfo(501, "antigravity"))
+        pet_event.cmd_event("PreInvocation")
+
+        # Process 501 exits.
+        (d1 / "stat").unlink()
+
+        monkeypatch.setattr(pet_event, "find_agent_info",
+                            lambda: pet_event.AgentInfo(502, "antigravity"))
+        pet_event.cmd_event("PreInvocation")
+
+        data = json.loads(config.SEEN_AGENTS_PATH.read_text("utf-8"))
+        assert "pid:501:5001" not in data
+        assert "pid:502:5002" in data
+
+
 class TestHideShow:
     @pytest.mark.parametrize("arg,expected", [
         (None, 0.0), ("", 0.0), ("0", 0.0), ("30", 30.0), ("1.5", 1.5),

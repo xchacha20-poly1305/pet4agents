@@ -20,6 +20,7 @@ are swallowed (logged to event.log) so hooks never block the coding agent.
 from __future__ import annotations
 
 import base64
+import fcntl
 import importlib.metadata
 import json
 import os
@@ -639,6 +640,119 @@ def _normalize_antigravity_event(event_name: str, hook_data: dict) -> str:
     return event_name
 
 
+def _read_process_starttime(pid: int) -> str:
+    """Read field 22 (starttime) from /proc/<pid>/stat, or "" if unavailable."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text("utf-8")
+    except OSError:
+        return ""
+    rparen = stat.rfind(")")
+    if rparen < 0:
+        return ""
+    fields = stat[rparen + 1 :].split()
+    # Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
+    return fields[19] if len(fields) > 19 else ""
+
+
+def _is_seen_pid_alive(pid: int, starttime: str) -> bool:
+    if starttime:
+        return _read_process_starttime(pid) == starttime
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def _spawn_key(parent_pid: int, session_id: str) -> str:
+    """Identity key for per-process spawn-once tracking."""
+    if parent_pid > 0:
+        return f"pid:{parent_pid}:{_read_process_starttime(parent_pid)}"
+    if session_id:
+        return f"session:{session_id}"
+    return ""
+
+
+_SEEN_SESSION_TTL_SECS = 24 * 60 * 60
+_SEEN_SESSION_MAX = 64
+
+
+def _prune_seen_agents(entries: dict[str, float], now: float) -> dict[str, float]:
+    """Drop exited PIDs and stale fallback session entries."""
+    kept: dict[str, float] = {}
+    sessions: list[tuple[float, str]] = []
+    for key, ts in entries.items():
+        if not isinstance(key, str) or not isinstance(ts, (int, float)):
+            continue
+        if key.startswith("pid:"):
+            parts = key.split(":", 2)
+            if len(parts) == 3:
+                try:
+                    pid = int(parts[1])
+                except ValueError:
+                    continue
+                if _is_seen_pid_alive(pid, parts[2]):
+                    kept[key] = float(ts)
+        elif key.startswith("session:"):
+            if now - float(ts) <= _SEEN_SESSION_TTL_SECS:
+                sessions.append((float(ts), key))
+    sessions.sort(reverse=True)
+    for ts, key in sessions[:_SEEN_SESSION_MAX]:
+        kept[key] = ts
+    return kept
+
+
+def _claim_spawn_key(key: str) -> bool:
+    """Atomically record `key` as having been seen for daemon startup.
+
+    Returns True if `key` was not recorded yet (first sight for this process
+    or session), False if it was already recorded. Empty keys cannot be
+    tracked and always return True.
+    """
+    if not key:
+        return True
+    try:
+        config.ensure_dirs()
+        fd = os.open(str(config.SEEN_AGENTS_PATH), os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = b""
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            raw += chunk
+        entries: dict[str, float] = {}
+        if raw.strip():
+            try:
+                loaded = json.loads(raw.decode("utf-8", "replace"))
+                if isinstance(loaded, dict):
+                    entries = loaded
+            except ValueError:
+                entries = {}
+        if key in entries:
+            return False
+        now = time.time()
+        entries = _prune_seen_agents(entries, now)
+        entries[key] = now
+        encoded = (json.dumps(entries) + "\n").encode("utf-8")
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, encoded)
+        return True
+    except OSError:
+        return True
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def cmd_event(event_name: str) -> None:
     """Forward a hook event to the daemon."""
     try:
@@ -695,10 +809,19 @@ def cmd_event(event_name: str) -> None:
             payload["source"] = source
 
         ok = send_to_daemon(payload)
+        first_seen = (
+            _claim_spawn_key(_spawn_key(agent.pid, payload["session_id"]))
+            if effective_event in {"SessionStart", "PreInvocation"}
+            else False
+        )
         if not ok:
-            # Daemon not running. Spawn on SessionStart (or PreInvocation when
-            # Antigravity resumes an existing conversation without SessionStart).
-            if effective_event in {"SessionStart", "PreInvocation"}:
+            # Daemon not running. Spawn on SessionStart, or on the first
+            # PreInvocation of an agent process (covers Antigravity resuming an
+            # existing conversation without SessionStart, while respecting a
+            # manual Exit / daemon-stop for the rest of that process's life).
+            if effective_event == "SessionStart" or (
+                effective_event == "PreInvocation" and first_seen
+            ):
                 spawn_daemon_event_worker(payload)
             else:
                 _log(f"daemon not running, skipping event={effective_event}")
